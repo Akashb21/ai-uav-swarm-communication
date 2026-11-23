@@ -16,6 +16,9 @@
 #include "airsim-udp-bridge.h"
 
 #include <cmath>
+#include <filesystem>
+#include <functional>
+#include <system_error>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -47,6 +50,107 @@ static double g_airSimOffsetY = 0.0;
 static double g_airSimOffsetZ = 0.0;
 
 static const double g_neighborRange = 150.0;
+static std::string g_outputDir = "results/phase2";
+
+static std::string
+OutputPath(const std::string& filename)
+{
+    return (std::filesystem::path(g_outputDir) / filename).string();
+}
+
+static bool
+PrepareOutputDirectory()
+{
+    std::error_code error;
+    std::filesystem::create_directories(g_outputDir, error);
+    if (error)
+    {
+        std::cerr << "[ERROR] Cannot create output directory '" << g_outputDir
+                  << "': " << error.message() << "\n";
+        return false;
+    }
+    return true;
+}
+
+static bool
+CleanPreviousRunOutputs()
+{
+    const std::vector<std::string> generatedFiles = {
+        "neighbors.csv", "airsim-mobility.csv", "packet-delivery.csv",
+        "packet-delivery.csv.tmp", "pdr-results.csv", "pdr-results.csv.tmp",
+        "packet-loss.csv", "packet-loss.csv.tmp", "trust-scores.csv",
+        "trust-scores.csv.tmp", "summary.csv", "uav-phase2.xml",
+        "uav-phase2.xml.tmp"
+    };
+    std::error_code error;
+    for (const auto& filename : generatedFiles)
+    {
+        std::filesystem::remove(OutputPath(filename), error);
+        if (error)
+        {
+            std::cerr << "[ERROR] Cannot remove previous output '" << OutputPath(filename)
+                      << "': " << error.message() << "\n";
+            return false;
+        }
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(g_outputDir, error))
+    {
+        if (error)
+        {
+            break;
+        }
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("uav-swarm-", 0) == 0 &&
+            (entry.path().extension() == ".pcap" || entry.path().extension() == ".pcapng"))
+        {
+            std::filesystem::remove(entry.path(), error);
+            if (error)
+            {
+                std::cerr << "[ERROR] Cannot remove previous packet capture '"
+                          << entry.path().string() << "': " << error.message() << "\n";
+                return false;
+            }
+        }
+    }
+    if (error)
+    {
+        std::cerr << "[ERROR] Cannot inspect output directory: " << error.message() << "\n";
+        return false;
+    }
+    return true;
+}
+
+static bool
+WriteAtomically(const std::string& filename,
+                const std::function<void(std::ostream&)>& writer)
+{
+    const std::string finalPath = OutputPath(filename);
+    const std::string temporaryPath = finalPath + ".tmp";
+    {
+        std::ofstream output(temporaryPath, std::ios::out | std::ios::trunc);
+        if (!output.is_open())
+        {
+            std::cerr << "[ERROR] Cannot open temporary output file: " << temporaryPath << "\n";
+            return false;
+        }
+        writer(output);
+        output.flush();
+        if (!output.good())
+        {
+            std::cerr << "[ERROR] Failed while writing: " << temporaryPath << "\n";
+            return false;
+        }
+    }
+    std::error_code error;
+    std::filesystem::rename(temporaryPath, finalPath, error);
+    if (error)
+    {
+        std::cerr << "[ERROR] Cannot replace output file '" << finalPath
+                  << "': " << error.message() << "\n";
+        return false;
+    }
+    return true;
+}
 
 struct AppPacketRecord
 {
@@ -97,6 +201,17 @@ PollAirSimMobility(AirSimMobilityContext* context)
 {
     double now = Simulator::Now().GetSeconds();
     context->bridge->Poll(now);
+
+    static bool firstPoll = true;
+
+    if (firstPoll)
+    {
+        std::cout << "[AirSim] First UDP poll at t = "
+                << now << " seconds" << std::endl;
+
+        firstPoll = false;
+    }
+
     if (context->bridge->HasInitialStates() && !context->initialStatesReceived)
     {
         context->initialStatesReceived = true;
@@ -137,6 +252,7 @@ PollAirSimMobility(AirSimMobilityContext* context)
                         << ',' << velocity.z
                         << ',' << state->timestamp
                         << ",0\n";
+            context->log.flush();
         }
         else if (state != nullptr)
         {
@@ -154,6 +270,7 @@ PollAirSimMobility(AirSimMobilityContext* context)
             context->log << std::fixed << std::setprecision(6) << now << ',' << i << ",Drone" << i + 1
                          << ',' << position.x << ',' << position.y << ',' << position.z
                          << ",0.000000,0.000000,0.000000," << state->timestamp << ",1\n";
+            context->log.flush();
         }
     }
     Simulator::Schedule(MilliSeconds(g_airSimUpdateMs), &PollAirSimMobility, context);
@@ -200,6 +317,7 @@ LogNeighbors(NodeContainer nodes, std::ofstream* neighborFile)
                 *neighborFile << std::fixed << std::setprecision(3) << now << ',' << i << ',' << j << ','
                               << distance << ',' << position.x << ',' << position.y << ',' << position.z << ','
                               << velocity.x << ',' << velocity.y << ',' << velocity.z << '\n';
+                neighborFile->flush();
             }
         }
     }
@@ -395,6 +513,108 @@ OnTrackedApplicationRx(Ptr<const Packet> packet, const Address& from)
     }
 }
 
+// Refresh application-level CSV snapshots while the simulation is running.
+// Each snapshot is written to a temporary file and atomically renamed, so readers
+// never observe a half-written CSV. Unreceived packets remain PENDING until finalization.
+static void
+RefreshLiveMetricFiles()
+{
+    uint64_t txPackets = g_packetRecords.size();
+    uint64_t rxPackets = 0;
+    for (const auto& entry : g_packetRecords)
+    {
+        if (entry.second.received)
+        {
+            ++rxPackets;
+        }
+    }
+    const uint64_t notYetReceived = txPackets - rxPackets;
+    const double pdrPercent = txPackets > 0
+        ? 100.0 * static_cast<double>(rxPackets) / static_cast<double>(txPackets)
+        : 0.0;
+    const double notReceivedPercent = txPackets > 0
+        ? 100.0 * static_cast<double>(notYetReceived) / static_cast<double>(txPackets)
+        : 0.0;
+
+    WriteAtomically("packet-delivery.csv", [&](std::ostream& out) {
+        out << "packet_id,source_uav,destination_uav,tx_time_s,rx_time_s,"
+               "end_to_end_delay_ms,hop_count,forwarding_path,status\n";
+        for (const auto& entry : g_packetRecords)
+        {
+            const AppPacketRecord& record = entry.second;
+            std::string path = "UAV0";
+            for (uint32_t forwarder : record.forwarders)
+            {
+                path += ">UAV" + std::to_string(forwarder);
+            }
+            path += ">UAV" + std::to_string(g_numUavs - 1);
+            const uint32_t hops = static_cast<uint32_t>(record.forwarders.size()) + 1;
+            out << record.sequence << ",0," << (g_numUavs - 1) << ","
+                << std::fixed << std::setprecision(6) << record.txTimeS << ",";
+            if (record.received)
+            {
+                out << record.rxTimeS << ","
+                    << (record.rxTimeS - record.txTimeS) * 1000.0 << ",";
+            }
+            else
+            {
+                out << ",,";
+            }
+            out << hops << "," << path << ","
+                << (record.received ? "DELIVERED" : "PENDING") << "\n";
+        }
+    });
+
+    WriteAtomically("pdr-results.csv", [&](std::ostream& out) {
+        out << "simulation_time_s,tx_packets,rx_packets,pdr_percent\n"
+            << std::fixed << std::setprecision(4)
+            << Simulator::Now().GetSeconds() << "," << txPackets << ","
+            << rxPackets << "," << pdrPercent << "\n";
+    });
+
+    WriteAtomically("packet-loss.csv", [&](std::ostream& out) {
+        out << "simulation_time_s,tx_packets,rx_packets,unreceived_packets,"
+               "unreceived_percent\n"
+            << std::fixed << std::setprecision(4)
+            << Simulator::Now().GetSeconds() << "," << txPackets << ","
+            << rxPackets << "," << notYetReceived << "," << notReceivedPercent << "\n";
+    });
+
+    WriteAtomically("trust-scores.csv", [&](std::ostream& out) {
+        out << "simulation_time_s,uav_id,role,forward_events,ip_drop_events,observed_events,"
+               "forwarding_trust_score_percent,status\n";
+        for (uint32_t i = 0; i < g_numUavs; ++i)
+        {
+            const bool endpoint = (i == 0 || i == g_numUavs - 1);
+            const uint64_t forwarded = g_forwardedByUav[i];
+            const uint64_t dropped = g_droppedByUav[i];
+            const uint64_t observed = forwarded + dropped;
+            out << std::fixed << std::setprecision(4) << Simulator::Now().GetSeconds()
+                << "," << i << "," << (endpoint ? "ENDPOINT" : "INTERMEDIATE")
+                << "," << forwarded << "," << dropped << "," << observed << ",";
+            if (endpoint)
+            {
+                out << "NA,ENDPOINT_NOT_SCORED\n";
+            }
+            else if (observed == 0)
+            {
+                out << "NA,NO_TRANSIT_OBSERVATIONS\n";
+            }
+            else
+            {
+                out << (100.0 * static_cast<double>(forwarded) /
+                        static_cast<double>(observed)) << ",OBSERVED\n";
+            }
+        }
+    });
+
+    const double now = Simulator::Now().GetSeconds();
+    if (now + 1.0 <= g_simTime)
+    {
+        Simulator::Schedule(Seconds(1.0), &RefreshLiveMetricFiles);
+    }
+}
+
 // ============================================================
 // Main
 // ============================================================
@@ -428,6 +648,7 @@ main(int argc, char* argv[])
         "Time at which UAV velocities change",
         g_mobilityChangeTime);
 
+    cmd.AddValue("outputDir", "Directory for all generated simulation files", g_outputDir);
     cmd.AddValue("useAirSim", "Receive Drone1..Drone6 mobility over UDP", g_useAirSim);
     cmd.AddValue("airSimBindAddress", "IPv4 address on which to bind the UDP receiver", g_airSimBindAddress);
     cmd.AddValue("airSimPort", "UDP port used by AirSim telemetry", g_airSimPort);
@@ -442,6 +663,11 @@ main(int argc, char* argv[])
     cmd.AddValue("airSimOffsetZ", "AirSim-to-NS-3 Z offset in metres", g_airSimOffsetZ);
 
     cmd.Parse(argc, argv);
+
+    if (g_outputDir.empty() || !PrepareOutputDirectory() || !CleanPreviousRunOutputs())
+    {
+        return 1;
+    }
 
     // --------------------------------------------------------
     // Safety adjustment
@@ -686,7 +912,7 @@ channel.AddPropagationLoss(
             mac,
             uavs);
 
-    phy.EnablePcapAll("results/phase2/uav-swarm");
+    phy.EnablePcapAll(OutputPath("uav-swarm"));
 
     // --------------------------------------------------------
     // Internet stack + AODV
@@ -750,10 +976,10 @@ for (uint32_t i = 0; i < g_numUavs; ++i)
 
     // Neighbor output is retained for analysis/plot.py.  Rows are directed and include
     // all UAV pairs within the documented 150 m analysis neighborhood range.
-    std::ofstream neighborFile("results/phase2/neighbors.csv");
+    std::ofstream neighborFile(OutputPath("neighbors.csv"), std::ios::out | std::ios::trunc);
     if (!neighborFile.is_open())
     {
-        std::cerr << "[ERROR] Could not open results/phase2/neighbors.csv\n";
+        std::cerr << "[ERROR] Could not open " << OutputPath("neighbors.csv") << "\n";
         return 1;
     }
     neighborFile << "time,uav_id,neighbor_id,distance_m,x_m,y_m,z_m,vx_mps,vy_mps,vz_mps\n";
@@ -768,10 +994,10 @@ for (uint32_t i = 0; i < g_numUavs; ++i)
         airSimContext->lastPosition.assign(g_numUavs, Vector(0.0, 0.0, 0.0));
         airSimContext->hasPosition.assign(g_numUavs, false);
         airSimContext->stale.assign(g_numUavs, false);
-        airSimContext->log.open("results/phase2/airsim-mobility.csv");
+        airSimContext->log.open(OutputPath("airsim-mobility.csv"), std::ios::out | std::ios::trunc);
         if (!airSimContext->log.is_open())
         {
-            std::cerr << "[ERROR] Could not open results/phase2/airsim-mobility.csv\n";
+            std::cerr << "[ERROR] Could not open " << OutputPath("airsim-mobility.csv") << "\n";
             return 1;
         }
         airSimContext->log << "time,uav_id,vehicle_name,x,y,z,vx,vy,vz,airsim_timestamp,stale\n";
@@ -790,23 +1016,76 @@ for (uint32_t i = 0; i < g_numUavs; ++i)
         }
     }
 
+
+    
     // --------------------------------------------------------
-    // NetAnim
+    // NetAnim - UAV Swarm Visualization
     // --------------------------------------------------------
 
     AnimationInterface animation(
-        "results/phase2/uav-phase2.xml");
+        OutputPath("uav-phase2.xml"));
 
+    // Smooth UAV mobility updates.
     animation.SetMobilityPollInterval(
-        Seconds(0.2));
+        MilliSeconds(50));
 
+    // Record packet metadata.
+    animation.EnablePacketMetadata(true);
+
+    // --------------------------------------------------------
+// Wi-Fi performance monitoring
+// --------------------------------------------------------
+
+// PHY-level transmission and reception drops.
+animation.EnableWifiPhyCounters(
+    Seconds(0),
+    Seconds(g_simTime),
+    Seconds(1.0));
+
+// MAC-level transmission, reception and drops.
+animation.EnableWifiMacCounters(
+    Seconds(0),
+    Seconds(g_simTime),
+    Seconds(1.0));
+
+    // Configure UAV labels, sizes and colors.
     for (uint32_t i = 0; i < g_numUavs; ++i)
     {
+        std::string description =
+            g_useAirSim
+                ? "Drone" + std::to_string(i + 1) +
+                      " / UAV-" + std::to_string(i)
+                : "UAV-" + std::to_string(i);
+
         animation.UpdateNodeDescription(
-            uavs.Get(i),
-            g_useAirSim ? "Drone" + std::to_string(i + 1) + " / UAV-" + std::to_string(i)
-                        : "UAV-" + std::to_string(i));
+            uavs.Get(i), description);
+
+        animation.UpdateNodeSize(
+            uavs.Get(i), 5.0, 5.0);
+
+        switch (i % 6)
+        {
+            case 0:
+                animation.UpdateNodeColor(uavs.Get(i), 0, 150, 255);
+                break;
+            case 1:
+                animation.UpdateNodeColor(uavs.Get(i), 0, 200, 100);
+                break;
+            case 2:
+                animation.UpdateNodeColor(uavs.Get(i), 255, 180, 0);
+                break;
+            case 3:
+                animation.UpdateNodeColor(uavs.Get(i), 180, 100, 255);
+                break;
+            case 4:
+                animation.UpdateNodeColor(uavs.Get(i), 255, 100, 100);
+                break;
+            case 5:
+                animation.UpdateNodeColor(uavs.Get(i), 0, 210, 210);
+                break;
+        }
     }
+
 
     // --------------------------------------------------------
     // Print IP addresses
@@ -916,6 +1195,7 @@ for (uint32_t i = 0; i < g_numUavs; ++i)
     }
 
     Simulator::Schedule(Seconds(1.0), &LogNeighbors, uavs, &neighborFile);
+    Simulator::ScheduleNow(&RefreshLiveMetricFiles);
 
     // --------------------------------------------------------
     // Stop simulation
@@ -962,7 +1242,7 @@ const double appLossPercent =
         : 0.0;
 
 // One row per application packet.
-std::ofstream deliveryFile("results/phase2/packet-delivery.csv");
+std::ofstream deliveryFile(OutputPath("packet-delivery.csv"), std::ios::out | std::ios::trunc);
 if (!deliveryFile.is_open())
 {
     std::cerr << "[ERROR] Could not open packet-delivery.csv\n";
@@ -1006,38 +1286,39 @@ for (const auto& entry : g_packetRecords)
 deliveryFile.close();
 
 // Application-level end-to-end PDR.
-std::ofstream pdrFile("results/phase2/pdr-results.csv");
+std::ofstream pdrFile(OutputPath("pdr-results.csv"), std::ios::out | std::ios::trunc);
 if (!pdrFile.is_open())
 {
     std::cerr << "[ERROR] Could not open pdr-results.csv\n";
     return 1;
 }
-pdrFile << "tx_packets,rx_packets,pdr_percent\n"
-        << appTxPackets << "," << appRxPackets << ","
-        << std::fixed << std::setprecision(4) << appPdrPercent << "\n";
+pdrFile << "simulation_time_s,tx_packets,rx_packets,pdr_percent\n"
+        << std::fixed << std::setprecision(4) << g_simTime << ","
+        << appTxPackets << "," << appRxPackets << "," << appPdrPercent << "\n";
 pdrFile.close();
 
 // Application-level end-to-end packet loss.
-std::ofstream lossFile("results/phase2/packet-loss.csv");
+std::ofstream lossFile(OutputPath("packet-loss.csv"), std::ios::out | std::ios::trunc);
 if (!lossFile.is_open())
 {
     std::cerr << "[ERROR] Could not open packet-loss.csv\n";
     return 1;
 }
-lossFile << "tx_packets,rx_packets,lost_packets,loss_percent\n"
+lossFile << "simulation_time_s,tx_packets,rx_packets,unreceived_packets,"
+            "unreceived_percent\n"
+         << std::fixed << std::setprecision(4) << g_simTime << ","
          << appTxPackets << "," << appRxPackets << ","
-         << appLostPackets << ","
-         << std::fixed << std::setprecision(4) << appLossPercent << "\n";
+         << appLostPackets << "," << appLossPercent << "\n";
 lossFile.close();
 
 // Forwarding-reliability estimate for intermediate UAVs only.
-std::ofstream trustFile("results/phase2/trust-scores.csv");
+std::ofstream trustFile(OutputPath("trust-scores.csv"), std::ios::out | std::ios::trunc);
 if (!trustFile.is_open())
 {
     std::cerr << "[ERROR] Could not open trust-scores.csv\n";
     return 1;
 }
-trustFile << "uav_id,role,forward_events,ip_drop_events,observed_events,"
+trustFile << "simulation_time_s,uav_id,role,forward_events,ip_drop_events,observed_events,"
              "forwarding_trust_score_percent,status\n";
 
 for (uint32_t i = 0; i < g_numUavs; ++i)
@@ -1047,7 +1328,8 @@ for (uint32_t i = 0; i < g_numUavs; ++i)
     const uint64_t dropped = g_droppedByUav[i];
     const uint64_t observed = forwarded + dropped;
 
-    trustFile << i << "," << (endpoint ? "ENDPOINT" : "INTERMEDIATE")
+    trustFile << std::fixed << std::setprecision(4) << g_simTime << "," << i
+              << "," << (endpoint ? "ENDPOINT" : "INTERMEDIATE")
               << "," << forwarded << "," << dropped << "," << observed << ",";
 
     if (endpoint)
@@ -1175,13 +1457,13 @@ trustFile.close();
     // --------------------------------------------------------
 
     std::ofstream summaryFile(
-        "results/phase2/summary.csv");
+        OutputPath("summary.csv"), std::ios::out | std::ios::trunc);
 
     if (!summaryFile.is_open())
     {
         std::cerr
             << "[ERROR] Could not open "
-            << "results/phase2/summary.csv\n";
+            << OutputPath("summary.csv") << "\n";
 
         Simulator::Destroy();
 
@@ -1214,7 +1496,7 @@ trustFile.close();
 
     summaryFile
         << "initial_speed_mps,"
-        << g_speed
+        << (g_useAirSim ? "NA_AIRSIM_TELEMETRY" : std::to_string(g_speed))
         << "\n";
 
     summaryFile
@@ -1228,7 +1510,9 @@ trustFile.close();
         << "\n";
 
     summaryFile
-        << "uav_initial_spacing_m,100\n";
+        << "uav_initial_spacing_m,"
+        << (g_useAirSim ? "NA_AIRSIM_TELEMETRY" : "100")
+        << "\n";
 
     summaryFile
         << "tx_packets,"
@@ -1363,22 +1647,22 @@ summaryFile << "application_packet_loss_percent," << appLossPercent << "\n";
         << "Output files:\n";
 
     std::cout
-        << "  results/phase2/summary.csv\n";
+        << "  " << OutputPath("summary.csv") << "\n";
 
     std::cout
-        << "  results/phase2/uav-phase2.xml\n";
+        << "  " << OutputPath("uav-phase2.xml") << "\n";
 
     std::cout
-        << "  results/phase2/neighbors.csv\n";
+        << "  " << OutputPath("neighbors.csv") << "\n";
 
-    std::cout << "  results/phase2/pdr-results.csv\n";
-std::cout << "  results/phase2/packet-loss.csv\n";
-std::cout << "  results/phase2/trust-scores.csv\n";
-std::cout << "  results/phase2/packet-delivery.csv\n";
+    std::cout << "  " << OutputPath("pdr-results.csv") << "\n";
+std::cout << "  " << OutputPath("packet-loss.csv") << "\n";
+std::cout << "  " << OutputPath("trust-scores.csv") << "\n";
+std::cout << "  " << OutputPath("packet-delivery.csv") << "\n";
 
     if (g_useAirSim)
     {
-        std::cout << "  results/phase2/airsim-mobility.csv\n";
+        std::cout << "  " << OutputPath("airsim-mobility.csv") << "\n";
     }
 
     std::cout
