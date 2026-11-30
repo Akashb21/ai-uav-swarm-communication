@@ -56,6 +56,7 @@ public:
     void Stop();
 
     void Poll(double now);
+    bool IsStopReceived() const;
 
 
     bool HasInitialStates() const;
@@ -109,6 +110,7 @@ private:
     int m_socketFd;
 
     bool m_running;
+    bool m_stopReceived;
 
 
     std::vector<AirSimUavState> m_states;
