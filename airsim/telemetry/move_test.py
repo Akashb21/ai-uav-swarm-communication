@@ -4,18 +4,16 @@ import math
 
 import os
 
-import socket
-
 import json
 
 import time
 
 import traceback
-from swarm_visualization_patch import SwarmVisualizer
+from swarm_visualization_patch import SwarmVisualizer, LinkStateListener
 
 # ============================================================
 
-# CITYENVIRON / AIRSIM - FINAL 6 UAV + NS-3 TELEMETRY CONTROLLER
+# CITYENVIRON / AIRSIM - FINAL 6 UAV SWARM CONTROLLER
 
 # ============================================================
 
@@ -101,7 +99,7 @@ LIDAR_NAME = "LidarSensor1"
 
 FLIGHT_Z = -9.0
 
-MISSION_DISTANCE = 20.0
+MISSION_DISTANCE = 60.0
 
 TARGET_TOLERANCE = 1.5
 
@@ -198,6 +196,18 @@ MAX_AVOIDANCES = 8
 BACKUP_TIME = 1.20
 
 MAX_RECOVERY_COUNT = 5
+# ---- obstacle avoidance upgrades ----
+# Committed side: once avoidance starts the UAV turns only toward ONE side
+# and keeps it until the obstacle is passed.
+AVOID_SIDE_FLIP_SCANS = 6       # blocked scans before flipping the side once
+MAX_COLLISIONS = 4              # real (non-terrain) collisions before giving up
+COLLISION_BACKOFF_TIME = 1.5    # seconds to back away from the hit point
+TEAMMATE_FILTER_RADIUS = 1.8    # ignore LiDAR hits on other UAVs (m, XY)
+TEAMMATE_KEEP_DIST = 4.5        # teammates closer than this still count as obstacles (m)
+SAFETY_RADIUS = 1.8             # UAV half-size + margin used to inflate obstacles (m)
+MAX_INFLATION_DEG = 40.0        # cap on the inflation angle for very close hits
+# Face the direction of travel (set UAV_FACE_TRAVEL=0 to keep yaw fixed).
+FACE_TRAVEL = os.getenv("UAV_FACE_TRAVEL", "1") != "0"
 
 # ---------------- Swarm separation ----------------
 
@@ -210,31 +220,13 @@ SEPARATION_GAIN = 0.35
 # It does not receive NS-3 neighbor/connectivity data from the C++ simulation.
 # Set UAV_TOPOLOGY_RANGE in the environment to test another threshold.
 TOPOLOGY_RANGE = float(
-    os.getenv("UAV_TOPOLOGY_RANGE", "150.0")
+    os.getenv("UAV_TOPOLOGY_RANGE", "15.0")
 )
-VISUAL_PERIOD = float(os.getenv("UAV_VISUAL_PERIOD", "0.10"))
+VISUAL_PERIOD = float(os.getenv("UAV_VISUAL_PERIOD", "0.20"))
 LABEL_HEIGHT = float(os.getenv("UAV_LABEL_HEIGHT", "2.5"))
 LABEL_SCALE = float(os.getenv("UAV_LABEL_SCALE", "1.5"))
 LABEL_DURATION = 0.16
 
-
-# ---------------- NS-3 telemetry ----------------
-
-NS3_ENABLED = True
-
-NS3_HOST = os.getenv("NS3_BRIDGE_HOST", "172.29.32.189")
-
-NS3_PORT = int(os.getenv("NS3_BRIDGE_PORT", "41451"))
-
-NS3_SEND_PERIOD = 0.10
-
-CONTROL = None
-
-VIS = None
-
-NS3_SOCKET = None
-
-LAST_NS3_SEND = {uav: 0.0 for uav in UAVS}
 
 LAST_POSITIONS = {}
 
@@ -305,7 +297,15 @@ for uav in UAVS:
         "formation_x": 0.0,
 
         "formation_y": 0.0,
-
+        "avoid_side": 0,
+        "side_blocked_scans": 0,
+        "side_flips": 0,
+        "heading_clear": MAX_SCAN_DISTANCE,
+        "last_collision_ts": None,
+        "collision_count": 0,
+        "escape_dx": None,
+        "escape_dy": None,
+        "yaw_cmd": 0.0,
     }
 
 # ============================================================
@@ -400,7 +400,7 @@ def heading_vector(uav, relative_deg):
 
 def connect():
 
-    global CONTROL, VIS, NS3_SOCKET
+    global CONTROL, VIS
 
     CONTROL = airsim.MultirotorClient()
 
@@ -422,21 +422,6 @@ def connect():
 
         print(f"[VIS] disabled: {exc}")
 
-    if NS3_ENABLED:
-
-        try:
-
-            NS3_SOCKET = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-
-            NS3_SOCKET.setblocking(False)
-
-            print(f"[NS3] Telemetry target = {NS3_HOST}:{NS3_PORT}")
-
-        except Exception as exc:
-
-            NS3_SOCKET = None
-
-            print(f"[NS3] telemetry disabled: {exc}")
 
 def hover(uav):
 
@@ -465,110 +450,6 @@ def fail(uav, reason):
     hover(uav)
 
     print(f"[{uav}] FAILED -> {reason}")
-
-# ============================================================
-
-# NS-3 telemetry
-
-# ============================================================
-
-def send_telemetry(uav, airsim_state, force=False):
-
-    if not NS3_ENABLED or NS3_SOCKET is None:
-
-        return
-
-    # Use a monotonic clock for rate limiting; keep wall-clock time
-
-    # separately for the timestamp sent to NS-3. Each UAV has its own timer.
-
-    now_mono = time.monotonic()
-
-    now_wall = time.time()
-
-    if uav not in LAST_NS3_SEND:
-
-        LAST_NS3_SEND[uav] = 0.0
-
-    if not force and (now_mono - LAST_NS3_SEND[uav]) < NS3_SEND_PERIOD:
-
-        return
-
-    k = airsim_state.kinematics_estimated
-
-    p = k.position
-
-    v = k.linear_velocity
-
-    idx = UAVS.index(uav)
-
-    payload = {
-
-        "uav_id": idx,
-
-        "vehicle_name": f"Drone{idx + 1}",
-
-        "airsim_name": uav,
-
-        "x": float(p.x_val),
-
-        "y": float(p.y_val),
-
-        "z": float(p.z_val),
-
-        "vx": float(v.x_val),
-
-        "vy": float(v.y_val),
-
-        "vz": float(v.z_val),
-
-        "timestamp": float(now_wall),
-
-        "airsim_timestamp": float(airsim_state.timestamp),
-
-    }
-
-    raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
-
-    try:
-
-        NS3_SOCKET.sendto(raw, (NS3_HOST, NS3_PORT))
-
-        LAST_NS3_SEND[uav] = now_mono
-
-    except (BlockingIOError, OSError) as exc:
-
-        if getattr(exc, "errno", None) not in (10035, 11):
-
-            print(f"[NS3] send warning: {exc}")
-
-def send_initial_telemetry_burst():
-
-    if not NS3_ENABLED or NS3_SOCKET is None:
-
-        return
-
-    for _ in range(6):
-
-        for uav in UAVS:
-
-            if STATE[uav]["failed"]:
-
-                continue
-
-            try:
-
-                st = CONTROL.getMultirotorState(vehicle_name=uav)
-
-                send_telemetry(uav, st, force=True)
-
-            except Exception:
-
-                pass
-
-        time.sleep(0.05)
-
-    print("[NS3] Initial telemetry burst sent for Drone1..Drone6.")
 
 # ============================================================
 
@@ -990,7 +871,6 @@ def initialize_routes():
 
             LAST_POSITIONS[uav] = p
 
-            send_telemetry(uav, st, force=True)
 
             print(
 
@@ -1188,108 +1068,76 @@ def normalized_scan_points(uav, lidar_data, vehicle_position):
 
     return points, "SensorLocalFrame"
 
+
 def scan_environment(uav, p):
-
     data = CONTROL.getLidarData(
-
         lidar_name=LIDAR_NAME,
-
         vehicle_name=uav,
-
     )
-
-    points, frame = normalized_scan_points(
-
-        uav,
-
-        data,
-
-        p,
-
-    )
-
+    points, frame = normalized_scan_points(uav, data, p)
     s = STATE[uav]
-
-    sectors = [MAX_SCAN_DISTANCE]  *  len(HEADINGS_DEG)
-
+    sectors = [MAX_SCAN_DISTANCE] * len(HEADINGS_DEG)
     usable = 0
-
     rdx = s["route_dx"]
-
     rdy = s["route_dy"]
-
     left_x = -rdy
-
     left_y = rdx
-
+    # Teammates are handled by swarm separation, not as LiDAR obstacles.
+    mates = [
+        (op.x_val, op.y_val, op.z_val)
+        for other, op in LAST_POSITIONS.items()
+        if other != uav and op is not None
+    ]
     for px, py, pz in points:
-
-        dist = math.sqrt(px  *  px + py  *  py + pz  *  pz)
-
+        dist = math.sqrt(px * px + py * py + pz * pz)
         if dist < MIN_POINT_DISTANCE or dist > MAX_SCAN_DISTANCE:
-
             continue
-
         if abs(pz) > VERTICAL_BAND:
-
             continue
-
-        forward = px  *  rdx + py  *  rdy
-
-        lateral = px  *  left_x + py  *  left_y
-
-        angle = math.degrees(
-
-            math.atan2(lateral, forward)
-
-        )
-
+        wx = p.x_val + px
+        wy = p.y_val + py
+        wz = p.z_val + pz
+        # Far teammates are ignored (swarm separation handles them); a
+        # teammate closer than TEAMMATE_KEEP_DIST stays a real obstacle.
+        if dist > TEAMMATE_KEEP_DIST and any(
+            math.hypot(wx - mx, wy - my) < TEAMMATE_FILTER_RADIUS
+            and abs(wz - mz) < 3.0
+            for mx, my, mz in mates
+        ):
+            continue
+        forward = px * rdx + py * rdy
+        lateral = px * left_x + py * left_y
+        angle = math.degrees(math.atan2(lateral, forward))
         if not -90.0 <= angle <= 90.0:
-
             continue
-
         usable += 1
-
-        nearest = min(
-
-            range(len(HEADINGS_DEG)),
-
-            key=lambda k: abs(angle - HEADINGS_DEG[k])
-
+        # Inflate every hit by the UAV's safety radius: a point at distance d
+        # blocks all headings within atan(SAFETY_RADIUS / d) of its bearing.
+        half = min(
+            max(SECTOR_HALF_WIDTH_DEG, math.degrees(math.atan2(SAFETY_RADIUS, dist))),
+            MAX_INFLATION_DEG,
         )
-
-        if abs(angle - HEADINGS_DEG[nearest]) <= SECTOR_HALF_WIDTH_DEG:
-
-            sectors[nearest] = min(
-
-                sectors[nearest],
-
-                dist
-
-            )
-
+        for k, h in enumerate(HEADINGS_DEG):
+            if abs(angle - h) <= half and dist < sectors[k]:
+                sectors[k] = dist
     s["sector"] = sectors
-
     s["points"] = usable
-
     s["lidar_frame"] = frame
-
-    if usable == 0:
-
+    if frame == "invalid-point-cloud":
         s["scan_valid"] = False
-
         return False
-
+    if usable == 0:
+        # AirSim LiDAR only returns points that HIT something. No hits inside
+        # range/band means open space (clear path), not a sensor fault.
+        n = s.get("empty_scans", 0) + 1
+        s["empty_scans"] = n
+        if n == 1:
+            print(f"[{uav}] LiDAR sees nothing in range -> treating as clear")
     s["scan_valid"] = True
-
     s["front"] = sectors[HEADINGS_DEG.index(0)]
-
     s["left"] = min(sectors[-1], sectors[-2], sectors[-3])
-
     s["right"] = min(sectors[0], sectors[1], sectors[2])
-
     s["last_scan_time"] = time.time()
-
     return True
 
 # ============================================================
@@ -1298,58 +1146,103 @@ def scan_environment(uav, p):
 
 # ============================================================
 
-def read_uav(uav):
 
+def front_cone(s):
+    """Nearest obstacle in the -15/0/+15 degree cone (wider than 'front')."""
+    i0 = HEADINGS_DEG.index(0)
+    return min(s["sector"][i0 - 1], s["sector"][i0], s["sector"][i0 + 1])
+
+
+def side_clearance(uav, side):
+    """Forward-weighted free space on one side (+1 = left, -1 = right)."""
     s = STATE[uav]
+    total = 0.0
+    for i, a in enumerate(HEADINGS_DEG):
+        if a * side > 0:
+            c = min(s["sector"][i], MAX_SCAN_DISTANCE) / MAX_SCAN_DISTANCE
+            total += c * math.cos(math.radians(a))
+    return total
 
+
+def pick_avoid_side(uav):
+    """Choose ONE side to pass the obstacle on (+1 left / -1 right)."""
+    s = STATE[uav]
+    left = side_clearance(uav, +1)
+    right = side_clearance(uav, -1)
+    prev = s["avoid_side"]
+    if prev and abs(left - right) < 0.15 * max(left, right, 1e-6):
+        return prev
+    return 1 if left >= right else -1
+
+
+def side_name(side):
+    return "LEFT" if side > 0 else "RIGHT"
+
+
+def scaled_speed(uav, speed):
+    """Slow down as the chosen heading gets closer to an obstacle."""
+    clear = STATE[uav]["heading_clear"]
+    span = max(OBSTACLE_TRIGGER - EMERGENCY_DISTANCE, 1e-6)
+    return speed * clamp((clear - EMERGENCY_DISTANCE) / span, 0.35, 1.0)
+
+
+def handle_collision(uav, st):
+    """React to a real impact: back away, commit to a side, keep flying."""
+    s = STATE[uav]
+    c = st.collision
+    stamp = getattr(c, "time_stamp", 0)
+    if stamp == s["last_collision_ts"]:
+        return
+    s["last_collision_ts"] = stamp
+    obj = str(c.object_name or "unknown obstacle")
+    if obj.lower().startswith(("landscape", "ground", "floor", "terrain")):
+        print(f"[{uav}] terrain contact ignored ({obj})")
+        return
+    s["collision_count"] += 1
+    print(f"[{uav}] COLLISION #{s['collision_count']} with {obj}")
+    if s["collision_count"] > MAX_COLLISIONS:
+        fail(uav, f"too many collisions (last: {obj})")
+        return
+    p = st.kinematics_estimated.position
+    ax = ay = 0.0
     try:
+        ax = p.x_val - c.impact_point.x_val
+        ay = p.y_val - c.impact_point.y_val
+    except Exception:
+        pass
+    if math.hypot(ax, ay) < 0.05:
+        try:
+            ax, ay = c.normal.x_val, c.normal.y_val
+        except Exception:
+            ax = ay = 0.0
+    if math.hypot(ax, ay) < 0.05:
+        ax, ay = -s["route_dx"], -s["route_dy"]
+    s["escape_dx"], s["escape_dy"] = norm2(ax, ay)
+    s["avoid_side"] = pick_avoid_side(uav)
+    s["side_blocked_scans"] = 0
+    s["side_flips"] = 0
+    s["mode"] = "RECOVERY"
+    s["recovery_started"] = time.time()
+    print(f"[{uav}] backing off, will pass {side_name(s['avoid_side'])}")
 
-        st = CONTROL.getMultirotorState(
 
-            vehicle_name=uav
-
-        )
-
+def read_uav(uav):
+    s = STATE[uav]
+    try:
+        st = CONTROL.getMultirotorState(vehicle_name=uav)
         p = st.kinematics_estimated.position
-
-        if st.collision.has_collided:
-
-            obj = (
-
-                st.collision.object_name
-
-                or "unknown obstacle"
-
-            )
-
-            fail(
-
-                uav,
-
-                f"collision with {obj}"
-
-            )
-
-            return None
-
         scan_environment(uav, p)
-
+        if st.collision.has_collided:
+            handle_collision(uav, st)
+            if s["failed"]:
+                return None
         s["position"] = p
-
         LAST_POSITIONS[uav] = p
-
-        send_telemetry(uav, st)
-
         return p
-
     except Exception as exc:
-
         print(f"[{uav}] DEBUG traceback for state/LiDAR error:")
-
         traceback.print_exc()
-
         fail(uav, f"AirSim state/LiDAR error: {exc}")
-
         return None
 
 # ============================================================
@@ -1404,71 +1297,37 @@ def separation_vector(uav, p):
 
 # ============================================================
 
-def command_velocity(uav, vx, vy, speed):
 
+def command_velocity(uav, vx, vy, speed, face=True):
     s = STATE[uav]
-
     if s["done"] or s["failed"]:
-
         return
-
     vx, vy = norm2(vx, vy)
-
-    # Add swarm separation, but cap its influence.
-
-    rx, ry = separation_vector(
-
-        uav,
-
-        s["position"]
-
-    )
-
-    vx += SEPARATION_GAIN  *  rx
-
-    vy += SEPARATION_GAIN  *  ry
-
+    rx, ry = separation_vector(uav, s["position"])
+    vx += SEPARATION_GAIN * rx
+    vy += SEPARATION_GAIN * ry
     vx, vy = norm2(vx, vy)
-
+    yaw = s["yaw_cmd"]
+    if FACE_TRAVEL and face and math.hypot(vx, vy) > 0.05:
+        target = math.degrees(math.atan2(vy, vx))
+        diff = ((target - yaw + 180.0) % 360.0) - 180.0
+        if abs(diff) > 12.0:          # ignore small jitter
+            yaw = target
+        s["yaw_cmd"] = yaw
     vx *= speed
-
     vy *= speed
-
     try:
-
         CONTROL.moveByVelocityZAsync(
-
             vx,
-
             vy,
-
             FLIGHT_Z,
-
             COMMAND_DURATION,
-
             drivetrain=airsim.DrivetrainType.MaxDegreeOfFreedom,
-
-            yaw_mode=airsim.YawMode(
-
-                is_rate=False,
-
-                yaw_or_rate=0.0,
-
-            ),
-
+            yaw_mode=airsim.YawMode(is_rate=False, yaw_or_rate=yaw),
             vehicle_name=uav,
-
         )
-
     except Exception as exc:
-
-        fail(
-
-            uav,
-
-            f"velocity command error: {exc}"
-
-        )
+        fail(uav, f"velocity command error: {exc}")
 
 # ============================================================
 
@@ -1546,53 +1405,34 @@ def candidate_score(uav, index, avoid_mode):
 
     )
 
+
 def choose_heading(uav, avoid_mode=False):
+    """Pick a heading. In avoid mode only the locked side is allowed.
 
+    Returns None when every allowed heading is too close to an obstacle.
+    """
     s = STATE[uav]
-
+    side = s["avoid_side"] if avoid_mode else 0
     best_i = None
-
     best_score = -1e9
-
-    for i in range(len(HEADINGS_DEG)):
-
-        score = candidate_score(
-
-            uav,
-
-            i,
-
-            avoid_mode
-
-        )
-
+    for i, a in enumerate(HEADINGS_DEG):
+        if side and a * side < 0:
+            continue                      # never turn toward the other side
+        if side and a == 0 and s["sector"][i] < CLEAR_DISTANCE:
+            continue                      # no straight run at a close obstacle
+        score = candidate_score(uav, i, avoid_mode)
+        if side and a * side > 0:
+            score += 0.05
         if score > best_score:
-
             best_score = score
-
             best_i = i
-
-    if best_i is None:
-
-        return s["route_dx"], s["route_dy"]
-
-    angle = float(
-
-        HEADINGS_DEG[best_i]
-
-    )
-
-    vx, vy = heading_vector(
-
-        uav,
-
-        angle
-
-    )
-
+    if best_i is None or best_score <= -1e8:
+        s["heading_clear"] = 0.0
+        return None
+    angle = float(HEADINGS_DEG[best_i])
     s["heading_deg"] = angle
-
-    return vx, vy
+    s["heading_clear"] = s["sector"][best_i]
+    return heading_vector(uav, angle)
 
 # ============================================================
 
@@ -1600,48 +1440,23 @@ def choose_heading(uav, avoid_mode=False):
 
 # ============================================================
 
+
 def enter_avoidance(uav, p):
-
     s = STATE[uav]
-
     if s["avoid_count"] >= MAX_AVOIDANCES:
-
-        enter_recovery(
-
-            uav,
-
-            "avoidance budget reached"
-
-        )
-
+        enter_recovery(uav, "avoidance budget reached")
         return
-
     s["avoid_count"] += 1
-
     s["avoid_started"] = time.time()
-
-    s["avoid_start_progress"] = route_progress(
-
-        uav,
-
-        p
-
-    )
-
+    s["avoid_start_progress"] = route_progress(uav, p)
     s["clear_scans"] = 0
-
+    s["avoid_side"] = pick_avoid_side(uav)
+    s["side_blocked_scans"] = 0
+    s["side_flips"] = 0
     s["mode"] = "AVOID"
-
     print(
-
-        f"[{uav}] AVOID #{s['avoid_count']} "
-
-        f"F={s['front']:.1f} "
-
-        f"L={s['left']:.1f} "
-
-        f"R={s['right']:.1f}"
-
+        f"[{uav}] AVOID #{s['avoid_count']} -> pass {side_name(s['avoid_side'])} "
+        f"F={s['front']:.1f} L={s['left']:.1f} R={s['right']:.1f}"
     )
 
 def enter_recovery(uav, reason):
@@ -1674,44 +1489,30 @@ def enter_recovery(uav, reason):
 
     )
 
+
 def recovery_step(uav):
-
     s = STATE[uav]
-
-    elapsed = (
-
-        time.time()
-
-        - s["recovery_started"]
-
-    )
-
-    if elapsed < BACKUP_TIME:
-
-        command_velocity(
-
-            uav,
-
-            -s["route_dx"],
-
-            -s["route_dy"],
-
-            RECOVERY_SPEED,
-
-        )
-
+    elapsed = time.time() - s["recovery_started"]
+    hit = s["escape_dx"] is not None
+    duration = COLLISION_BACKOFF_TIME if hit else BACKUP_TIME
+    if elapsed < duration:
+        if hit:
+            ex, ey = s["escape_dx"], s["escape_dy"]
+        else:
+            ex, ey = -s["route_dx"], -s["route_dy"]
+        command_velocity(uav, ex, ey, RECOVERY_SPEED, face=False)
         return
-
+    s["escape_dx"] = None
+    s["escape_dy"] = None
     s["mode"] = "AVOID"
-
     s["avoid_started"] = time.time()
-
     s["clear_scans"] = 0
-
+    s["avoid_side"] = pick_avoid_side(uav)
+    s["side_blocked_scans"] = 0
+    s["side_flips"] = 0
     print(
-
-        f"[{uav}] RECOVERY COMPLETE -> AVOID"
-
+        f"[{uav}] RECOVERY COMPLETE -> AVOID "
+        f"(pass {side_name(s['avoid_side'])})"
     )
 
 # ============================================================
@@ -1720,318 +1521,140 @@ def recovery_step(uav):
 
 # ============================================================
 
+
 def controller_step(uav):
-
     s = STATE[uav]
-
     if s["done"] or s["failed"]:
-
         return
-
     p = read_uav(uav)
-
     if p is None:
-
         return
-
     progress = route_progress(uav, p)
-
     distance_to_target = math.hypot(
-
         s["target_x"] - p.x_val,
-
         s["target_y"] - p.y_val,
-
     )
-
-    # Target check.
-
     if (
-
         distance_to_target <= TARGET_TOLERANCE
-
         or progress >= MISSION_DISTANCE - 0.25
-
     ):
-
         s["done"] = True
-
         s["mode"] = "DONE"
-
         hover(uav)
-
         print(
-
             f"[{uav}] SUCCESS -> TARGET REACHED "
-
             f"POS=({p.x_val:.2f},{p.y_val:.2f},{p.z_val:.2f})"
-
         )
-
         return
-
-    # Invalid LiDAR: bounded recovery rather than stopping the swarm.
-
     if not s["scan_valid"]:
-
         if s["mode"] == "NORMAL":
-
-            enter_recovery(
-
-                uav,
-
-                "invalid/empty LiDAR scan"
-
-            )
-
+            enter_recovery(uav, "invalid/empty LiDAR scan")
             return
-
-    # Detect stall in normal mode.
-
     if progress - s["last_progress"] >= 0.25:
-
         s["last_progress"] = progress
-
         s["last_progress_time"] = time.time()
-
     elif (
-
         s["mode"] == "NORMAL"
-
         and time.time() - s["last_progress_time"] > 4.0
-
     ):
-
-        enter_avoidance(
-
-            uav,
-
-            p
-
-        )
-
+        enter_avoidance(uav, p)
         s["last_progress_time"] = time.time()
-
+    cone = front_cone(s)
     if s["mode"] == "NORMAL":
-
-        if s["front"] <= OBSTACLE_TRIGGER:
-
-            enter_avoidance(
-
-                uav,
-
-                p
-
-            )
-
+        if cone <= OBSTACLE_TRIGGER:
+            enter_avoidance(uav, p)
             return
-
-        vx, vy = choose_heading(
-
-            uav,
-
-            avoid_mode=False
-
-        )
-
-        command_velocity(
-
-            uav,
-
-            vx,
-
-            vy,
-
-            NORMAL_SPEED,
-
-        )
-
+        res = choose_heading(uav, avoid_mode=False)
+        if res is None:
+            enter_avoidance(uav, p)
+            return
+        vx, vy = res
+        command_velocity(uav, vx, vy, scaled_speed(uav, NORMAL_SPEED))
     elif s["mode"] == "AVOID":
-
-        elapsed = (
-
-            time.time()
-
-            - s["avoid_started"]
-
-        )
-
+        elapsed = time.time() - s["avoid_started"]
         if elapsed > MAX_AVOID_TIME:
-
-            enter_recovery(
-
-                uav,
-
-                "avoidance timeout"
-
-            )
-
+            enter_recovery(uav, "avoidance timeout")
             return
-
-        progress_delta = (
-
-            progress
-
-            - s["avoid_start_progress"]
-
-        )
-
-        if s["front"] >= CLEAR_DISTANCE:
-
+        progress_delta = progress - s["avoid_start_progress"]
+        if cone >= CLEAR_DISTANCE:
             s["clear_scans"] += 1
-
         else:
-
             s["clear_scans"] = 0
-
         if (
-
             progress_delta >= REQUIRED_PASS_PROGRESS
-
             and s["clear_scans"] >= REQUIRED_CLEAR_SCANS
-
         ):
-
             s["mode"] = "REJOIN"
-
             s["clear_scans"] = 0
-
-            print(
-
-                f"[{uav}] OBSTACLE PASSED -> REJOIN"
-
-            )
-
+            print(f"[{uav}] OBSTACLE PASSED -> REJOIN")
             return
-
-        if s["front"] <= EMERGENCY_DISTANCE:
-
-            vx, vy = choose_heading(
-
-                uav,
-
-                avoid_mode=True
-
+        res = choose_heading(uav, avoid_mode=True)
+        if res is None:
+            # Locked side is blocked: brake away, flip the side once,
+            # then fall back to recovery.
+            s["side_blocked_scans"] += 1
+            if (
+                s["side_blocked_scans"] >= AVOID_SIDE_FLIP_SCANS
+                and s["side_flips"] < 1
+            ):
+                s["avoid_side"] = -s["avoid_side"]
+                s["side_flips"] += 1
+                s["side_blocked_scans"] = 0
+                print(
+                    f"[{uav}] side blocked -> now passing "
+                    f"{side_name(s['avoid_side'])}"
+                )
+            elif (
+                s["side_blocked_scans"] >= 2 * AVOID_SIDE_FLIP_SCANS
+                and s["side_flips"] >= 1
+            ):
+                enter_recovery(uav, "blocked on both sides")
+                return
+            command_velocity(
+                uav, -s["route_dx"], -s["route_dy"],
+                RECOVERY_SPEED, face=False,
             )
-
         else:
-
-            vx, vy = choose_heading(
-
-                uav,
-
-                avoid_mode=True
-
-            )
-
-        command_velocity(
-
-            uav,
-
-            vx,
-
-            vy,
-
-            AVOID_SPEED,
-
-        )
-
+            s["side_blocked_scans"] = 0
+            vx, vy = res
+            command_velocity(uav, vx, vy, scaled_speed(uav, AVOID_SPEED))
     elif s["mode"] == "REJOIN":
-
-        offset = lateral_offset(
-
-            uav,
-
-            p
-
-        )
-
-        if abs(offset) <= 1.2:
-
-            s["mode"] = "NORMAL"
-
-            print(
-
-                f"[{uav}] ROUTE REJOINED -> NORMAL"
-
-            )
-
+        if cone <= OBSTACLE_TRIGGER:
+            enter_avoidance(uav, p)
             return
-
-        correction = clamp(
-
-            -offset  *  0.15,
-
-            -0.45,
-
-            0.45
-
-        )
-
+        offset = lateral_offset(uav, p)
+        if abs(offset) <= 1.2:
+            s["mode"] = "NORMAL"
+            print(f"[{uav}] ROUTE REJOINED -> NORMAL")
+            return
+        correction = clamp(-offset * 0.15, -0.45, 0.45)
+        # Do not steer back toward the route if that side is not clear.
+        side_free = s["left"] if correction > 0 else s["right"]
+        if side_free < OBSTACLE_TRIGGER:
+            correction = 0.0
         left_x = -s["route_dy"]
-
         left_y = s["route_dx"]
-
-        vx = (
-
-            s["route_dx"]
-
-            + left_x  *  correction
-
-        )
-
-        vy = (
-
-            s["route_dy"]
-
-            + left_y  *  correction
-
-        )
-
-        command_velocity(
-
-            uav,
-
-            vx,
-
-            vy,
-
-            REJOIN_SPEED,
-
-        )
-
+        vx = s["route_dx"] + left_x * correction
+        vy = s["route_dy"] + left_y * correction
+        s["heading_clear"] = cone
+        command_velocity(uav, vx, vy, scaled_speed(uav, REJOIN_SPEED))
     elif s["mode"] == "RECOVERY":
-
         recovery_step(uav)
-
     now = time.time()
-
     if now - s["last_log"] >= 0.8:
-
         print(
-
             f"[{uav}] {s['mode']:<9} "
-
             f"POS=({p.x_val:7.2f},{p.y_val:7.2f},{p.z_val:6.2f}) "
-
             f"REM={distance_to_target:5.1f} "
-
             f"PROG={progress:5.1f} "
-
             f"F={s['front']:4.1f} "
-
             f"L={s['left']:4.1f} "
-
             f"R={s['right']:4.1f} "
-
             f"HDG={s['heading_deg']:5.0f} "
-
+            f"SIDE={side_name(s['avoid_side']) if s['avoid_side'] else '-':<5} "
             f"PTS={s['points']:3d} "
-
             f"{s['lidar_frame']}"
-
         )
-
         s["last_log"] = now
 
 # ============================================================
@@ -2062,7 +1685,6 @@ def run_swarm():
 
         print(f"DRONE {i} = {uav}")
 
-    print(f"NS-3 telemetry = {NS3_HOST}:{NS3_PORT}")
 
     print("========================================")
 
@@ -2149,14 +1771,30 @@ def run_swarm():
         print(f"[VIS] Final refresh failed: {exc}")
 
     for uav in UAVS:
-
         try:
-
             hover(uav)
-
         except Exception as exc:
-
             print(f"[WARN] Could not hover {uav}: {exc}")
+
+    # Slightly faster, controlled descent before the final land command.
+    # AirSim's landAsync() does not expose a descent-speed parameter.
+    # CityEnviron's nominal ground level is assumed to be NED z=0.0;
+    # adjust LANDING_GROUND_Z if the map's ground level differs.
+    LANDING_GROUND_Z = 0.0
+    LANDING_DESCENT_SPEED = 1.0  # m/s; modest increase, not aggressive
+
+    print("\n[LANDING] Controlled descent, then final land command...")
+    for uav in UAVS:
+        try:
+            CONTROL.moveToZAsync(
+                LANDING_GROUND_Z,
+                LANDING_DESCENT_SPEED,
+                vehicle_name=uav
+            ).join()
+            CONTROL.landAsync(vehicle_name=uav).join()
+            print(f"[LANDING] {uav} landed.")
+        except Exception as exc:
+            print(f"[LANDING][WARN] {uav}: {exc}")
 
 def final_report():
 
@@ -2262,15 +1900,6 @@ def shutdown():
 
             pass
 
-    if NS3_SOCKET is not None:
-
-        try:
-
-            NS3_SOCKET.close()
-
-        except Exception:
-
-            pass
 
 if __name__ == "__main__":
 
@@ -2278,13 +1907,20 @@ if __name__ == "__main__":
 
         connect()
 
+        # Optional real link state from NS-3: set UAV_LINK_PORT (e.g. 41452).
+        # Without it, links use the distance threshold instead.
+        LINK_SOURCE = None
+        _link_port = int(os.getenv("UAV_LINK_PORT", "0"))
+        if _link_port > 0:
+            LINK_SOURCE = LinkStateListener(_link_port)
+
         VISUALIZER = SwarmVisualizer(
             VIS,
             UAVS,
             airsim.Vector3r,
             topology_range=TOPOLOGY_RANGE,
+            link_source=LINK_SOURCE,
             refresh_period=VISUAL_PERIOD,
-            marker_lifetime=max(0.25, 2 * VISUAL_PERIOD),
             label_height=LABEL_HEIGHT,
             label_scale=LABEL_SCALE,
         )
@@ -2329,7 +1965,6 @@ if __name__ == "__main__":
 
         initialize_routes()
 
-        send_initial_telemetry_burst()
 
         print("\n[SYSTEM] Starting swarm movement...")
 
